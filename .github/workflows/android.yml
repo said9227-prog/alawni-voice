@@ -40,14 +40,15 @@ jobs:
           accept-android-sdk-licenses: true
           log-accepted-android-sdk-licenses: false
 
-      - name: Install Android SDK platform 36.1 and Build Tools
+      - name: Install required Android SDK platform and Build Tools
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null
+          # setup-android@v4 already accepts SDK licenses. Do not pipe "yes"
+          # into sdkmanager --licenses: sdkmanager exits early and causes
+          # "yes: Broken pipe" when bash pipefail is enabled.
           sdkmanager --install \
             "platforms;android-36-ext1" \
-            "build-tools;36.0.0" \
-            "platform-tools"
+            "build-tools;36.0.0"
           sdkmanager --list_installed
 
       - name: Verify Sherpa-ONNX AAR
