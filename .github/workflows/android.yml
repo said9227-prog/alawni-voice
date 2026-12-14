@@ -7,41 +7,70 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: alawni-voice-android-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build_and_test:
     name: Build, Test, and Package Release APK
-    runs-on: ubuntu-latest
+    # Pin a stable runner image instead of ubuntu-latest to avoid SDK image changes.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
           cache: gradle
 
+      # v4 no longer requests Google's removed "tools" SDK package.
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
 
-      - name: Download Sherpa-ONNX Android AAR (v1.12.32)
+      - name: Install Android SDK platform 36.1 and Build Tools
         run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager --install \
+            "platforms;android-36-ext1" \
+            "build-tools;36.0.0" \
+            "platform-tools"
+          sdkmanager --list_installed
+
+      - name: Verify Sherpa-ONNX AAR
+        run: |
+          set -euo pipefail
           mkdir -p app/libs
-          curl -fL --retry 3 --retry-delay 5 \
-            -o app/libs/sherpa-onnx.aar \
-            https://huggingface.co/csukuangfj2/sherpa-onnx-libs/resolve/main/android/aar/sherpa-onnx-1.12.32.aar || \
-          curl -fL --retry 3 --retry-delay 5 \
-            -o app/libs/sherpa-onnx.aar \
-            https://huggingface.co/csukuangfj/sherpa-onnx-libs/resolve/main/android/aar/sherpa-onnx-1.12.0.aar
-          ls -lh app/libs/sherpa-onnx.aar
+          if [ ! -s app/libs/sherpa-onnx.aar ]; then
+            echo "Sherpa-ONNX AAR is not committed; Gradle will download the pinned AAR during configuration."
+          else
+            file app/libs/sherpa-onnx.aar
+            ls -lh app/libs/sherpa-onnx.aar
+          fi
 
       - name: Grant execute permission for Gradle Wrapper
         run: chmod +x gradlew
 
+      - name: Verify Java and Gradle wrapper
+        run: |
+          java -version
+          ./gradlew --version
+
       - name: Run Unit & Robolectric Tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace --info 2>&1 | tee test-build.log
+        run: ./gradlew --no-daemon :app:testDebugUnitTest --stacktrace --info 2>&1 | tee test-build.log
 
       - name: Prepare Release Signing Keystore
         env:
@@ -49,13 +78,20 @@ jobs:
           SECRET_STORE_PASS: ${{ secrets.STORE_PASSWORD }}
           SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > "${{ github.workspace }}/my-upload-key.jks"
+            echo "$KEYSTORE_B64" | base64 --decode > "${{ github.workspace }}/my-upload-key.jks"
+            test -s "${{ github.workspace }}/my-upload-key.jks"
+            if [ -z "$SECRET_STORE_PASS" ] || [ -z "$SECRET_KEY_PASS" ]; then
+              echo "The upload keystore exists, but STORE_PASSWORD or KEY_PASSWORD is missing."
+              exit 1
+            fi
             echo "KEYSTORE_PATH=${{ github.workspace }}/my-upload-key.jks" >> "$GITHUB_ENV"
             echo "STORE_PASSWORD=$SECRET_STORE_PASS" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=$SECRET_KEY_PASS" >> "$GITHUB_ENV"
           else
-            keytool -genkeypair -v \
+            echo "No upload keystore secret found; generating a temporary CI signing key."
+            keytool -genkeypair -noprompt -v \
               -keystore "${{ github.workspace }}/ci-upload-key.jks" \
               -storepass "alawni_ci_store" \
               -alias "upload" \
@@ -68,13 +104,17 @@ jobs:
           fi
 
       - name: Build Release APK
-        run: ./gradlew :app:assembleRelease --stacktrace --info 2>&1 | tee release-build.log
+        run: ./gradlew --no-daemon :app:assembleRelease --stacktrace --info 2>&1 | tee release-build.log
 
-      - name: Verify APK Output & Print Version Info
+      - name: Verify APK Output, Signature, and SHA-256
         run: |
-          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          set -euo pipefail
+          APK_PATH="$(find app/build/outputs/apk/release -type f -name '*.apk' -print -quit)"
           test -n "$APK_PATH"
+          test -s "$APK_PATH"
           ls -lh "$APK_PATH"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$APK_PATH"
+          sha256sum "$APK_PATH"
 
       - name: Upload Test Reports
         if: always()
@@ -84,6 +124,8 @@ jobs:
           path: |
             app/build/reports/tests/
             test-build.log
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload Build Logs
         if: always()
@@ -93,10 +135,14 @@ jobs:
           path: |
             release-build.log
             test-build.log
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload Release APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: alawni-voice-release-apk
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+          retention-days: 30
